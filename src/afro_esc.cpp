@@ -94,6 +94,8 @@ EscRetCode AfroESC::Reset(int _i2c_handle, int _i2c_address) {
   battery_voltage_ = 0.0;
   commutation_count_ = 0;
   revolution_count_ = 0.0;
+  has_previous_sample_ = false;
+  rpm_ = std::numeric_limits<double>::quiet_NaN();
   return EscRetCode::kOk;
 }
 
@@ -110,11 +112,25 @@ EscRetCode AfroESC::WriteThrottle() {
 }
 
 EscRetCode AfroESC::UpdateRevolutionCount() {
-  EscRetCode status;
-  status = ReadWordData(kRegGetSpeed, commutation_count_);
+  int count;
+  const auto status = ReadWordData(kRegGetSpeed, count);
   if (status != EscRetCode::kOk) {
+    rpm_ = std::numeric_limits<double>::quiet_NaN();
     return status;
   }
+  const auto sample_time = std::chrono::steady_clock::now();
+  rpm_ = std::numeric_limits<double>::quiet_NaN();
+  if (has_previous_sample_) {
+    const double seconds =
+        std::chrono::duration<double>(sample_time - previous_sample_time_).count();
+    if (seconds > 0.0) {
+      // Register 0x02 returns commutation pulses since the previous read.
+      rpm_ = static_cast<double>(count) * 60.0 / (pole_pairs_ * seconds);
+    }
+  }
+  previous_sample_time_ = sample_time;
+  has_previous_sample_ = true;
+  commutation_count_ = count;
   revolution_count_ = static_cast<double>(commutation_count_) / pole_pairs_;
   return EscRetCode::kOk;
 }
@@ -122,6 +138,8 @@ EscRetCode AfroESC::UpdateRevolutionCount() {
 int AfroESC::GetCommutationCount() { return commutation_count_; }
 
 double AfroESC::GetRevolutionCount() { return revolution_count_; }
+
+double AfroESC::GetRpm() const { return rpm_; }
 
 EscRetCode AfroESC::UpdateBatteryAdc() {
   EscRetCode status;
@@ -180,7 +198,13 @@ bool AfroESC::available() { return available_; }
 void AfroESC::SetAvailable(bool available) { available_ = available; }
 void AfroESC::SetIndex(int index) { index_ = index; }
 int AfroESC::index() { return index_; }
-void AfroESC::SetAddress(int _address) { i2c_address_ = _address; }
+void AfroESC::SetAddress(int _address) {
+  if (i2c_address_ != _address) {
+    has_previous_sample_ = false;
+    rpm_ = std::numeric_limits<double>::quiet_NaN();
+  }
+  i2c_address_ = _address;
+}
 int AfroESC::address() { return i2c_address_; }
 bool AfroESC::InUse() { return in_use_; }
 void AfroESC::SetInUse(bool _in_use) { in_use_ = _in_use; }

@@ -17,6 +17,13 @@
 
 #include <fcntl.h>
 
+#include <chrono>
+#include <cstdint>
+#include <fstream>
+#include <stdexcept>
+#include <iomanip>
+#include <limits>
+
 #include <hippo_control_msgs/msg/actuator_controls.hpp>
 #include <hippo_msgs/msg/esc_rpms.hpp>
 #include <hippo_msgs/msg/esc_voltages.hpp>
@@ -41,7 +48,7 @@ using std::placeholders::_2;
 static constexpr int kArmingStatePeriodMs = 200;
 static constexpr int kVoltagePeriodMs = 500;
 static constexpr int kThrottleInputTimeoutMs = 500;
-static constexpr int kSendThrottlePeriodMs = 20;
+static constexpr int kEscTelemetryPeriodMs = 20;
 
 class ESC : public rclcpp::Node {
  public:
@@ -64,6 +71,16 @@ class ESC : public rclcpp::Node {
     paramter_callback_handle_ = add_on_set_parameters_callback(
         std::bind(&ESC::onSetParameters, this, _1));
     InitParams();
+    const auto timing_csv = declare_parameter<std::string>("command_timing_csv", "");
+    if (!timing_csv.empty()) {
+      timing_stream_.open(timing_csv, std::ios::out | std::ios::trunc);
+      if (!timing_stream_)
+        throw std::runtime_error("Could not open ESC command timing CSV: " + timing_csv);
+      timing_stream_ << "command_header_ros_ns,receive_ros_ns,receive_steady_ns,"
+                        "first_write_start_steady_ns,last_write_end_steady_ns,callback_end_steady_ns,"
+                        "armed,timeout_recovery,write_failures,"
+                        "write0_us,write1_us,write2_us,write3_us,write4_us,write5_us,write6_us,write7_us\n";
+    }
 
     esc_voltage_pub_ = this->create_publisher<hippo_msgs::msg::EscVoltages>(
         "esc_voltages", 50);
@@ -84,9 +101,9 @@ class ESC : public rclcpp::Node {
         this, get_clock(), std::chrono::milliseconds(kThrottleInputTimeoutMs),
         std::bind(&ESC::OnInputTimeout, this));
 
-    // send_throttle_timer_ = rclcpp::create_timer(
-    //     this, get_clock(), std::chrono::milliseconds(kSendThrottlePeriodMs),
-    //     std::bind(&ESC::OnSendThrottle, this));
+    read_esc_rpms_timer_ = rclcpp::create_timer(
+        this, get_clock(), std::chrono::milliseconds(kEscTelemetryPeriodMs),
+        std::bind(&ESC::OnReadEscRpms, this));
 
     read_battery_timer_ = rclcpp::create_timer(
         this, get_clock(), std::chrono::milliseconds(kVoltagePeriodMs),
@@ -157,7 +174,30 @@ class ESC : public rclcpp::Node {
     control_timeout_timer_->cancel();
   }
 
-  void OnSendThrottle() { SendThrottle(); }
+  void OnReadEscRpms() {
+    hippo_msgs::msg::EscRpms rpm_msg;
+    rpm_msg.header.stamp = now();
+    rpm_msg.rpms.fill(std::numeric_limits<double>::quiet_NaN());
+    rpm_msg.revolutions.fill(std::numeric_limits<double>::quiet_NaN());
+    rpm_msg.commutations.fill(-1);
+
+    for (size_t i = 0; i < escs_.size(); ++i) {
+      auto &esc = escs_[i];
+      if (!esc.available()) {
+        continue;
+      }
+      if (esc.UpdateRevolutionCount() != EscRetCode::kOk) {
+        RCLCPP_ERROR(get_logger(),
+                     "Failed to read commutations from thruster %d at address %X",
+                     esc.index(), esc.address());
+        continue;
+      }
+      rpm_msg.commutations[i] = esc.GetCommutationCount();
+      rpm_msg.revolutions[i] = esc.GetRevolutionCount();
+      rpm_msg.rpms[i] = esc.GetRpm();
+    }
+    esc_rpm_pub_->publish(rpm_msg);
+  }
 
   void PublishBatteryState() {
     sensor_msgs::msg::BatteryState voltage_msg;
@@ -221,6 +261,28 @@ class ESC : public rclcpp::Node {
 
   void OnThrusterCommand(
       const hippo_control_msgs::msg::ActuatorControls::SharedPtr msg) {
+    const auto receipt = std::chrono::steady_clock::now();
+    const auto steady_ns = [](std::chrono::steady_clock::time_point time) {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(
+          time.time_since_epoch()).count();
+    };
+    const int64_t receive_ros_ns = now().nanoseconds();
+    const bool timeout_recovery = timed_out_;
+    const bool armed_at_receipt = armed_;
+    int64_t first_write_ns = -1, last_write_end_ns = -1;
+    int write_failures = 0;
+    std::array<int64_t, kNumEscs> write_us;
+    write_us.fill(-1);
+    const auto record_timing = [&]() {
+      if (!timing_stream_) return;
+      timing_stream_ << rclcpp::Time(msg->header.stamp).nanoseconds() << ','
+                     << receive_ros_ns << ',' << steady_ns(receipt) << ','
+                     << first_write_ns << ',' << last_write_end_ns << ','
+                     << steady_ns(std::chrono::steady_clock::now()) << ','
+                     << armed_at_receipt << ',' << timeout_recovery << ',' << write_failures;
+      for (const auto duration : write_us) timing_stream_ << ',' << duration;
+      timing_stream_ << '\n';
+    };
     // reset/restart the timeout timer since we got a message
     control_timeout_timer_->reset();
     if (timed_out_) {
@@ -232,6 +294,7 @@ class ESC : public rclcpp::Node {
     }
     if (!armed_) {
       SetThrottleAll(0.0);
+      record_timing();
       return;
     }
     for (int i = 0; i < static_cast<int>(msg->control.size()); i++) {
@@ -249,12 +312,21 @@ class ESC : public rclcpp::Node {
         continue;
       }
       escs_[i].SetThrottle(msg->control[i]);
-      if (escs_[i].WriteThrottle() != EscRetCode::kOk) {
+      const auto write_start = std::chrono::steady_clock::now();
+      if (first_write_ns < 0) first_write_ns = steady_ns(write_start);
+      const auto status = escs_[i].WriteThrottle();
+      const auto write_end = std::chrono::steady_clock::now();
+      last_write_end_ns = steady_ns(write_end);
+      write_us[i] = std::chrono::duration_cast<std::chrono::microseconds>(
+          write_end - write_start).count();
+      if (status != EscRetCode::kOk) {
+        ++write_failures;
         RCLCPP_ERROR(get_logger(),
                      "Failed to set motor speed for thruster %d at address %X",
                      escs_[i].index(), escs_[i].address());
       }
     }
+    record_timing();
   }
 
   void SetThrottleAll(double _thrust) {
@@ -271,8 +343,6 @@ class ESC : public rclcpp::Node {
    */
   int SendThrottle(bool force = false) {
     int ret = 0;
-    hippo_msgs::msg::EscRpms rpm_msg;
-    int i = 0;
     if ((timed_out_ || !armed_) && !force) {
       return 0;
     }
@@ -285,23 +355,8 @@ class ESC : public rclcpp::Node {
               esc.index(), esc.address());
           ret = -1;
         }
-        if (esc.UpdateRevolutionCount() != EscRetCode::kOk) {
-          RCLCPP_ERROR(get_logger(),
-                       "Failed to read rpm from thruster %d at address %X",
-                       esc.index(), esc.address());
-          rpm_msg.rpms[i] = std::numeric_limits<double>::quiet_NaN();
-          rpm_msg.commutations[i] = std::numeric_limits<int64_t>::quiet_NaN();
-          rpm_msg.revolutions[i] = std::numeric_limits<double>::quiet_NaN();
-        } else {
-          rpm_msg.revolutions[i] = esc.GetRevolutionCount();
-          rpm_msg.rpms[i] =
-              esc.GetRevolutionCount() / kSendThrottlePeriodMs * 1e3;
-          rpm_msg.commutations[i] = esc.GetCommutationCount();
-        }
       }
-      ++i;
     }
-    esc_rpm_pub_->publish(rpm_msg);
     return ret;
   }
 
@@ -425,8 +480,9 @@ class ESC : public rclcpp::Node {
   std::array<AfroESC, kNumEscs> escs_;
   std::string i2c_device_;
   int i2c_handle_;
+  std::ofstream timing_stream_;
   rclcpp::TimerBase::SharedPtr control_timeout_timer_;
-  rclcpp::TimerBase::SharedPtr send_throttle_timer_;
+  rclcpp::TimerBase::SharedPtr read_esc_rpms_timer_;
   rclcpp::TimerBase::SharedPtr read_battery_timer_;
   rclcpp::TimerBase::SharedPtr send_arming_state_timer_;
   rclcpp::Subscription<hippo_control_msgs::msg::ActuatorControls>::SharedPtr

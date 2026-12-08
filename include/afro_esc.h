@@ -20,6 +20,8 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <chrono>
+#include <limits>
 
 #include "esc.h"
 class AfroESC : public ESCBase {
@@ -47,6 +49,9 @@ class AfroESC : public ESCBase {
   bool in_use_{false};
   double revolution_count_;
   int commutation_count_;
+  std::chrono::steady_clock::time_point previous_sample_time_{};
+  bool has_previous_sample_{false};
+  double rpm_{std::numeric_limits<double>::quiet_NaN()};
   int battery_adc_;
   double battery_voltage_;
 
@@ -64,6 +69,7 @@ class AfroESC : public ESCBase {
   EscRetCode UpdateRevolutionCount();
   int GetCommutationCount();
   double GetRevolutionCount();
+  double GetRpm() const;
   EscRetCode UpdateBatteryAdc();
   double GetBatteryVoltage();
   EscRetCode UpdateTemperatureAdc();
