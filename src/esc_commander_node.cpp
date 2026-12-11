@@ -96,6 +96,9 @@ class ESC : public rclcpp::Node {
 
     arming_servie_ = create_service<std_srvs::srv::SetBool>(
         "arm", std::bind(&ESC::ServeArming, this, _1, _2));
+    arming_servie_->configure_introspection(
+        get_clock(), rclcpp::QoS(10).reliable(),
+        RCL_SERVICE_INTROSPECTION_CONTENTS);
 
     control_timeout_timer_ = rclcpp::create_timer(
         this, get_clock(), std::chrono::milliseconds(kThrottleInputTimeoutMs),
